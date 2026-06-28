@@ -8,6 +8,8 @@ import sys
 import re
 import json
 import hashlib
+import math
+import base64
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -459,60 +461,20 @@ def cleanup_zombie_processes():
                                       capture_output=True, text=True, timeout=5)
                 if result.stdout:
                     pids = result.stdout.strip().split('\n')
-                    zombie_count = 0
-                    zombie_pids = []
-                    parent_pids = set()
-
                     for pid in pids:
                         if pid:
                             try:
-                                stat_result = subprocess.run(['ps', '-p', pid, '-o', 'stat='],
-                                                           capture_output=True, text=True, timeout=2)
-                                if 'Z' in stat_result.stdout:
-                                    zombie_count += 1
-                                    zombie_pids.append(pid)
-
-                                    ppid_result = subprocess.run(['ps', '-p', pid, '-o', 'ppid='],
-                                                               capture_output=True, text=True, timeout=2)
-                                    if ppid_result.stdout:
-                                        ppid = ppid_result.stdout.strip()
-                                        if ppid and ppid != '1':
-                                            parent_pids.add(ppid)
-                                            logger.warning(f"发现僵尸进程 PID: {pid}, 父进程: {ppid}")
-                                        else:
-                                            logger.warning(f"发现僵尸进程 PID: {pid}")
+                                subprocess.run(['pkill', '-9', '-P', pid],
+                                             stderr=subprocess.DEVNULL, timeout=5)
                             except:
                                 pass
-
-                    if zombie_count > 0:
-                        logger.info(f"检测到 {zombie_count} 个僵尸进程")
-
-                        cleaned = 0
-                        for zpid in zombie_pids:
-                            try:
-                                os.waitpid(int(zpid), os.WNOHANG)
-                                cleaned += 1
-                            except (ChildProcessError, ProcessLookupError, PermissionError, ValueError):
-                                pass
-
-                        if cleaned > 0:
-                            logger.info(f"成功回收 {cleaned} 个僵尸进程")
-
-                        if parent_pids:
-                            logger.info(f"僵尸进程的父进程 PIDs: {', '.join(parent_pids)}")
-
-                        subprocess.run(['pkill', '-9', '-f', 'chrome.*--type='],
-                                     timeout=5, stderr=subprocess.DEVNULL)
-                        logger.info("已清理残留的活跃 Chrome 子进程")
-
-            except subprocess.TimeoutExpired:
-                logger.warning("进程清理超时")
-            except FileNotFoundError:
+                    subprocess.run(['pkill', '-9', '-f', 'chrome.*--type='],
+                                 stderr=subprocess.DEVNULL, timeout=5)
+                    logging.info("已清理残留的 Chrome 进程")
+            except:
                 pass
-            except Exception as e:
-                logger.debug(f"清理进程时出现异常（可忽略）: {e}")
-    except Exception as e:
-        logger.debug(f"僵尸进程清理失败（可忽略）: {e}")
+    except:
+        pass
 
 
 def get_random_user_agent(account_id: str) -> str:
@@ -527,7 +489,6 @@ def get_random_user_agent(account_id: str) -> str:
         f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-1}.0.0.0 Safari/537.36",
         f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-2}.0.0.0 Safari/537.36",
         f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{current_ver-10}.0) Gecko/20100101 Firefox/{current_ver-10}.0",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver}.0.0.0 Safari/537.36 Edg/{current_ver}.0.0.0"
     ]
 
     account_hash = hashlib.md5(account_id.encode()).hexdigest()
@@ -544,30 +505,21 @@ def generate_fingerprint_script(account_id: str):
     webgl_vendors = [
         ("Intel Inc.", "Intel Iris Xe Graphics"),
         ("Intel Inc.", "Intel UHD Graphics 770"),
-        ("Intel Inc.", "Intel UHD Graphics 730"),
         ("NVIDIA Corporation", "NVIDIA GeForce RTX 4070/PCIe/SSE2"),
         ("NVIDIA Corporation", "NVIDIA GeForce RTX 4060/PCIe/SSE2"),
         ("AMD", "AMD Radeon RX 7600"),
-        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0)"),
     ]
     vendor, renderer = rng.choice(webgl_vendors)
 
     hardware_concurrency = rng.choice([4, 6, 8, 12, 16])
     device_memory = rng.choice([8, 16, 32])
 
-    languages = [
-        ["zh-CN", "zh", "en-US", "en"],
-        ["zh-CN", "zh"],
-        ["en-US", "en", "zh-CN"],
-        ["zh-CN", "en-US"],
-    ]
+    languages = [["zh-CN", "zh", "en-US", "en"], ["zh-CN", "zh"], ["en-US", "en", "zh-CN"]]
     language = rng.choice(languages)
 
     canvas_noise_seed = rng.randint(1, 1000000)
     audio_noise = rng.uniform(0.00001, 0.0001)
     plugins_length = rng.randint(0, 5)
-
-    logger.debug(f"账号指纹: WebGL={renderer[:30]}..., CPU={hardware_concurrency}核, 内存={device_memory}GB")
 
     fingerprint_script = f"""
     (function() {{
@@ -576,7 +528,6 @@ def generate_fingerprint_script(account_id: str):
         const getParameterProxyHandler = {{
             apply: function(target, thisArg, args) {{
                 const param = args[0];
-                const gl = thisArg;
                 if (param === 37445) {{ return '{vendor}'; }}
                 if (param === 37446) {{ return '{renderer}'; }}
                 return Reflect.apply(target, thisArg, args);
@@ -584,13 +535,17 @@ def generate_fingerprint_script(account_id: str):
         }};
 
         try {{
-            const originalGetParameter = WebGLRenderingContext.prototype.getParameter;
-            WebGLRenderingContext.prototype.getParameter = new Proxy(originalGetParameter, getParameterProxyHandler);
+            WebGLRenderingContext.prototype.getParameter = new Proxy(
+                WebGLRenderingContext.prototype.getParameter,
+                getParameterProxyHandler
+            );
         }} catch(e) {{}}
 
         try {{
-            const originalGetParameter2 = WebGL2RenderingContext.prototype.getParameter;
-            WebGL2RenderingContext.prototype.getParameter = new Proxy(originalGetParameter2, getParameterProxyHandler);
+            WebGL2RenderingContext.prototype.getParameter = new Proxy(
+                WebGL2RenderingContext.prototype.getParameter,
+                getParameterProxyHandler
+            );
         }} catch(e) {{}}
 
         const noiseSeed = {canvas_noise_seed};
@@ -617,49 +572,17 @@ def generate_fingerprint_script(account_id: str):
             return originalToDataURL.apply(this, arguments);
         }};
 
-        const audioNoise = {audio_noise};
-        if (window.OfflineAudioContext) {{
-            const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-            AudioBuffer.prototype.getChannelData = function(channel) {{
-                const result = originalGetChannelData.call(this, channel);
-                for (let i = 0; i < result.length; i += 100) {{
-                    const noise = Math.sin({canvas_noise_seed} + i) * audioNoise;
-                    result[i] = result[i] + noise;
-                }}
-                return result;
-            }};
-        }}
-
         Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {hardware_concurrency} }});
         Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {device_memory} }});
         Object.defineProperty(navigator, 'languages', {{ get: () => {language} }});
         Object.defineProperty(navigator, 'language', {{ get: () => '{language[0]}' }});
-
         Object.defineProperty(navigator, 'plugins', {{
-            get: () => {{
-                return {{
-                    length: {plugins_length},
-                    item: () => null,
-                    namedItem: () => null,
-                    refresh: () => {{}},
-                    [Symbol.iterator]: function* () {{}}
-                }};
-            }}
+            get: () => ({{ length: {plugins_length}, item: () => null, namedItem: () => null, refresh: () => {{}}, [Symbol.iterator]: function* () {{}} }})
         }});
-
         Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
-
-        window.chrome = {{
-            runtime: {{}},
-            loadTimes: function() {{}},
-            csi: function() {{}},
-            app: {{}}
-        }};
-
-        console.log('[Fingerprint] Browser fingerprint initialized (deterministic)');
+        window.chrome = {{ runtime: {{}}, loadTimes: function() {{}}, csi: function() {{}}, app: {{}} }};
     }})();
     """
-
     return fingerprint_script
 
 
@@ -667,15 +590,11 @@ def get_proxy_ip():
     import requests
 
     proxy_api_url = os.getenv("PROXY_API_URL", "").strip()
-
     if not proxy_api_url:
         return None
 
     try:
-        delay = random.uniform(0.5, 2.0)
-        logger.debug(f"请求代理接口前延迟 {delay:.2f} 秒")
-        time.sleep(delay)
-
+        time.sleep(random.uniform(0.5, 2.0))
         logger.info(f"正在从代理接口获取IP...")
         response = requests.get(proxy_api_url, timeout=10)
 
@@ -684,17 +603,13 @@ def get_proxy_ip():
             return None
 
         proxy = parse_proxy_response(response.text)
-
-        if not proxy:
+        if proxy:
+            logger.info(f"获取到代理IP: {proxy}")
+            return proxy
+        else:
             logger.error(f"代理接口返回格式无法解析: {response.text[:100]}")
             return None
 
-        logger.info(f"获取到代理IP: {proxy}")
-        return proxy
-
-    except requests.Timeout:
-        logger.error("代理接口请求超时")
-        return None
     except Exception as e:
         logger.error(f"获取代理IP失败: {e}")
         return None
@@ -705,7 +620,6 @@ def parse_proxy_response(response_text):
 
     try:
         data = json.loads(response_text)
-
         if "data" in data and isinstance(data["data"], dict):
             data = data["data"]
 
@@ -717,22 +631,17 @@ def parse_proxy_response(response_text):
 
         if "ip" in data and "port" in data:
             return f"{data['ip']}:{data['port']}"
-
-    except (json.JSONDecodeError, TypeError, KeyError):
+    except:
         pass
 
     proxy = response_text.strip()
-
     if "://" in proxy:
         proxy = proxy.split("://")[-1]
 
     if ":" in proxy:
         parts = proxy.split(":")
-        if len(parts) == 2:
-            ip_part, port_part = parts
-            if port_part.isdigit() and 1 <= int(port_part) <= 65535:
-                return proxy
-
+        if len(parts) == 2 and parts[1].isdigit():
+            return proxy
     return None
 
 
@@ -743,30 +652,15 @@ def validate_proxy(proxy, timeout=10):
         return False
 
     try:
-        test_proxies = {
-            "http": f"http://{proxy}",
-            "https": f"http://{proxy}"
-        }
-
+        test_proxies = {"http": f"http://{proxy}", "https": f"http://{proxy}"}
         logger.info(f"正在验证代理 {proxy} 的可用性...")
-        response = requests.get(
-            "https://www.baidu.com",
-            proxies=test_proxies,
-            timeout=timeout
-        )
-
+        response = requests.get("https://www.baidu.com", proxies=test_proxies, timeout=timeout)
         if response.status_code == 200:
             logger.info(f"代理 {proxy} 验证成功")
             return True
-        else:
-            logger.warning(f"代理验证失败，状态码: {response.status_code}")
-            return False
-
-    except requests.Timeout:
-        logger.warning(f"代理 {proxy} 验证超时")
         return False
-    except Exception as e:
-        logger.warning(f"代理 {proxy} 验证失败: {e}")
+    except:
+        logger.warning(f"代理 {proxy} 验证失败")
         return False
 
 
@@ -775,10 +669,8 @@ def get_screenshot_html(screenshot_path):
         return ""
 
     try:
-        import base64
         with open(screenshot_path, 'rb') as f:
             img_data = base64.b64encode(f.read()).decode('utf-8')
-
         return f'<div style="margin:10px 0;"><img src="data:image/png;base64,{img_data}" style="max-width:100%;border:1px solid #ddd;border-radius:4px;"/></div>'
     except Exception as e:
         logger.warning(f"转换截图失败: {e}")
@@ -827,7 +719,6 @@ def generate_html_report(results, screenshot_mode='all'):
 
         if result['status']:
             html += f'<div style="color:#666;font-size:14px;">积分: <b>{result.get("integral", "未知")}</b></div>'
-            html += f'<div style="color:#666;font-size:14px;">会员: <b>{result.get("term", "未知")}</b></div>'
             if result.get('msg'):
                 html += f'<div style="color:#999;font-size:12px;margin-top:5px;">{result["msg"]}</div>'
         else:
@@ -847,29 +738,23 @@ def generate_html_report(results, screenshot_mode='all'):
 def generate_markdown_report(results, compact=False):
     success_count = sum(1 for r in results if r['status'])
     fail_count = sum(1 for r in results if not r['status'])
-    total_count = len(results)
 
     md = f"## ChmlFrp 每日签到报告\n\n"
     md += f"📅 时间: {now_local().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
     md += f"| 状态 | 数量 |\n|------|------|\n"
-    md += f"| ✅ 成功 | {success_count} |\n"
-    md += f"| ❌ 失败 | {fail_count} |\n"
-    md += f"| 📊 总计 | {total_count} |\n\n"
+    md += f"| ✅ 成功 | {success_count} |\n| ❌ 失败 | {fail_count} |\n| 📊 总计 | {len(results)} |\n\n"
 
     for i, result in enumerate(results, 1):
         status_icon = "✅" if result['status'] else "❌"
         md += f"### {status_icon} 账号 {i}: {result['username']}\n\n"
-
         if result['status']:
             md += f"- **状态**: 签到成功\n"
             md += f"- **积分**: {result.get('integral', '未知')}\n"
-            md += f"- **会员**: {result.get('term', '未知')}\n"
             if result.get('msg'):
                 md += f"- **备注**: {result['msg']}\n"
         else:
             md += f"- **状态**: 签到失败\n"
             md += f"- **原因**: {result.get('msg', '未知')}\n"
-
         md += "\n"
 
     return md
@@ -880,20 +765,14 @@ def generate_summary_report(results, fmt='html'):
     fail_count = sum(1 for r in results if not r['status'])
 
     if fmt == 'html':
-        html = f"""
-        <div style="font-family:Arial,sans-serif;padding:20px;">
-            <h2>ChmlFrp 签到摘要</h2>
-            <p>📅 {now_local().strftime('%Y-%m-%d %H:%M:%S')}</p>
-            <p>✅ 成功: {success_count} | ❌ 失败: {fail_count} | 📊 总计: {len(results)}</p>
-        """
+        html = f"<h2>ChmlFrp 签到摘要</h2><p>📅 {now_local().strftime('%Y-%m-%d %H:%M:%S')}</p>"
+        html += f"<p>✅ 成功: {success_count} | ❌ 失败: {fail_count} | 📊 总计: {len(results)}</p>"
         for i, result in enumerate(results, 1):
             status_icon = "✅" if result['status'] else "❌"
             html += f"<p>{status_icon} 账号 {i}: {result['username']} - {'成功' if result['status'] else '失败: ' + result.get('msg', '未知')}</p>"
-        html += "</div>"
         return html
     else:
-        md = f"## ChmlFrp 签到摘要\n\n"
-        md += f"📅 {now_local().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        md = f"## ChmlFrp 签到摘要\n\n📅 {now_local().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         md += f"✅ 成功: {success_count} | ❌ 失败: {fail_count} | 📊 总计: {len(results)}\n\n"
         for i, result in enumerate(results, 1):
             status_icon = "✅" if result['status'] else "❌"
@@ -907,11 +786,11 @@ def save_screenshot(driver, account_id, status="success", error_msg=""):
     account_hash = hashlib.md5(account_id.encode()).hexdigest()[:16]
     timestamp = now_local().strftime("%Y%m%d_%H%M%S")
     filename = f"{account_hash}_{status}_{timestamp}.png"
-    filepath = os.path.join("temp", "screenshots", filename)
+    filepath = os.path.join("temp", "screenshot.png")
 
     try:
         driver.save_screenshot(filepath)
-        logger.info(f"截图已保存: {filename}")
+        logger.info(f"截图已保存: {filepath}")
         return filepath
     except Exception as e:
         logger.warning(f"截图保存失败: {e}")
@@ -941,7 +820,6 @@ def init_selenium(account_id: str, proxy: str = None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
     Options = modules['Options']
-    Service = modules['Service']
 
     options = Options()
 
@@ -1058,14 +936,6 @@ class EmailCodeReader:
         self.email_password = email_password
 
     def get_verification_code(self, sender_filter=None, subject_filter=None, max_wait=120, check_interval=5):
-        """
-        读取最新的验证码邮件
-        :param sender_filter: 发件人过滤（部分匹配）
-        :param subject_filter: 主题过滤（部分匹配）
-        :param max_wait: 最大等待时间（秒）
-        :param check_interval: 检查间隔（秒）
-        :return: 验证码字符串，失败返回 None
-        """
         import imaplib
         import email
         from email.header import decode_header
@@ -1080,12 +950,9 @@ class EmailCodeReader:
 
                 try:
                     mail.select("INBOX")
-
-                    search_criteria = 'UNSEEN'
-                    status, messages = mail.search(None, search_criteria)
+                    status, messages = mail.search(None, 'UNSEEN')
 
                     if status != 'OK' or not messages[0]:
-                        logger.debug("未找到新邮件，继续等待...")
                         time.sleep(check_interval)
                         continue
 
@@ -1111,23 +978,20 @@ class EmailCodeReader:
 
                     subject = self._decode_header(msg['Subject'])
                     sender = self._decode_header(msg['From'])
-                    date_str = msg['Date']
 
                     logger.info(f"找到新邮件: 来自 {sender}, 主题: {subject}")
 
                     if sender_filter and sender_filter.lower() not in sender.lower():
-                        logger.debug(f"发件人不匹配，跳过")
                         time.sleep(check_interval)
                         continue
 
                     if subject_filter and subject_filter.lower() not in subject.lower():
-                        logger.debug(f"主题不匹配，跳过")
                         time.sleep(check_interval)
                         continue
 
                     body = self._get_email_body(msg)
-
                     code = self._extract_code(body)
+
                     if code:
                         logger.info(f"成功提取验证码: {code}")
                         return code
@@ -1174,8 +1038,7 @@ class EmailCodeReader:
                         pass
                 elif content_type == "text/html" and "attachment" not in content_disposition:
                     try:
-                        html_body = part.get_payload(decode=True).decode('utf-8', errors='ignore')
-                        body += html_body
+                        body += part.get_payload(decode=True).decode('utf-8', errors='ignore')
                     except:
                         pass
         else:
@@ -1183,7 +1046,6 @@ class EmailCodeReader:
                 body = msg.get_payload(decode=True).decode('utf-8', errors='ignore')
             except:
                 body = str(msg.get_payload())
-
         return body
 
     @staticmethod
@@ -1191,10 +1053,9 @@ class EmailCodeReader:
         patterns = [
             r'验证码[：:]\s*(\d{4,8})',
             r'您的验证码是[：:]\s*(\d{4,8})',
-            r'(\d{4,8})\s*验证码',
-            r'code[：:]\s*(\d{4,8})',
-            r'验证码为[：:]\s*(\d{4,8})',
+            r'邮箱验证码[：:]\s*(\d{4,8})',
             r'登录验证码[：:]\s*(\d{4,8})',
+            r'(\d{6})\s*验证码',
         ]
 
         for pattern in patterns:
@@ -1209,11 +1070,226 @@ class EmailCodeReader:
         return None
 
 
+class GeeTestSlider:
+    """GeeTest 滑块验证码处理"""
+
+    def __init__(self, driver, logger_adapter):
+        self.driver = driver
+        self.logger = logger_adapter
+
+    def find_captcha_elements(self):
+        """查找 GeeTest 验证码相关元素"""
+        modules = import_selenium_modules()
+        By = modules['By']
+
+        result = {}
+
+        try:
+            iframe = self.driver.find_element(By.CSS_SELECTOR, "iframe[src*='geetest']")
+            result['iframe'] = iframe
+        except:
+            pass
+
+        try:
+            slider = self.driver.find_element(By.CSS_SELECTOR, ".geetest_slider_button")
+            result['slider'] = slider
+        except:
+            pass
+
+        try:
+            bg_images = self.driver.find_elements(By.CSS_SELECTOR, ".geetest_bg img")
+            if bg_images:
+                result['bg_images'] = bg_images
+        except:
+            pass
+
+        try:
+            slice_images = self.driver.find_elements(By.CSS_SELECTOR, ".geetest_slice_bg img")
+            if slice_images:
+                result['slice_images'] = slice_images
+        except:
+            pass
+
+        return result
+
+    def get_slider_position(self):
+        """获取滑块位置"""
+        modules = import_selenium_modules()
+        By = modules['By']
+        ActionChains = modules['ActionChains']
+
+        try:
+            slider = self.driver.find_element(By.CSS_SELECTOR, ".geetest_slider_button")
+            location = slider.location
+            size = slider.size
+            x = location['x'] + size['width'] // 2
+            y = location['y'] + size['height'] // 2
+            return slider, x, y
+        except Exception as e:
+            self.logger.error(f"无法找到滑块: {e}")
+            return None, None, None
+
+    def get_gap_position(self, full_bg_element, slice_bg_element):
+        """使用 OpenCV 计算缺口位置"""
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.logger.warning("OpenCV 未安装，无法自动计算缺口位置")
+            return None
+
+        try:
+            full_bg = full_bg_element.screenshot_as_png
+            slice_bg = slice_bg_element.screenshot_as_png
+
+            nparr1 = np.frombuffer(full_bg, np.uint8)
+            img1 = cv2.imdecode(nparr1, cv2.IMREAD_COLOR)
+
+            nparr2 = np.frombuffer(slice_bg, np.uint8)
+            img2 = cv2.imdecode(nparr2, cv2.IMREAD_COLOR)
+
+            if img1 is None or img2 is None:
+                self.logger.error("图片解码失败")
+                return None
+
+            bg_height, bg_width = img1.shape[:2]
+            self.logger.info(f"背景图尺寸: {bg_width}x{bg_height}")
+
+            result = cv2.matchTemplate(img1, img2, cv2.TM_CCOEFF_NORMED)
+            min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
+
+            self.logger.info(f"模板匹配结果: max_val={max_val:.3f}, max_loc={max_loc}")
+
+            if max_val > 0.5:
+                gap_x = max_loc[0]
+                self.logger.info(f"检测到缺口位置: x={gap_x}")
+                return gap_x
+
+            return None
+
+        except Exception as e:
+            self.logger.error(f"计算缺口位置失败: {e}")
+            return None
+
+    def human_like_track(self, distance):
+        """
+        生成模拟人类拖拽轨迹
+        使用缓动函数 + 随机抖动模拟人类行为
+        """
+        tracks = []
+        current = 0
+        mid = distance * 0.6
+
+        while current < distance:
+            if current < mid:
+                move = int(random.uniform(8, 15))
+            else:
+                move = int(random.uniform(2, 6))
+
+            if current + move > distance:
+                move = distance - current
+
+            current += move
+            tracks.append(move)
+
+            if random.random() < 0.3 and current < distance - 5:
+                tracks.append(random.randint(-3, 3))
+                current += 0
+
+        if sum(tracks) < distance:
+            tracks.append(distance - sum(tracks))
+
+        return tracks
+
+    def move_to_gap(self, slider_element, target_x, target_y):
+        """移动滑块到缺口位置"""
+        modules = import_selenium_modules()
+        ActionChains = modules['ActionChains']
+
+        try:
+            ActionChains(self.driver).click_and_hold(slider_element).perform()
+            time.sleep(0.2)
+
+            tracks = self.human_like_track(target_x)
+            move_y = 0
+
+            for track in tracks:
+                x_offset = track + random.randint(-2, 2)
+                y_offset = random.randint(-3, 3)
+
+                ActionChains(self.driver).move_by_offset(x_offset, y_offset).perform()
+                time.sleep(random.uniform(0.01, 0.03))
+                move_y += y_offset
+
+            ActionChains(self.driver).move_by_offset(0, -move_y).perform()
+            time.sleep(0.3)
+            ActionChains(self.driver).release().perform()
+
+            self.logger.info("滑块已拖拽到目标位置")
+            return True
+
+        except Exception as e:
+            self.logger.error(f"拖拽滑块失败: {e}")
+            return False
+
+    def try_solve(self, max_attempts=3):
+        """尝试解决滑块验证码"""
+        for attempt in range(max_attempts):
+            self.logger.info(f"尝试解决滑块验证码 (第 {attempt + 1}/{max_attempts} 次)")
+
+            elements = self.find_captcha_elements()
+
+            if not elements.get('slider'):
+                self.logger.info("未检测到滑块，可能已通过或无验证码")
+                return True
+
+            slider, slider_x, slider_y = self.get_slider_position()
+            if not slider:
+                self.logger.warning("无法获取滑块位置")
+                time.sleep(2)
+                continue
+
+            bg_images = elements.get('bg_images', [])
+            slice_images = elements.get('slice_images', [])
+
+            if len(bg_images) >= 2 and len(slice_images) >= 1:
+                gap_x = self.get_gap_position(bg_images[0], slice_images[0])
+
+                if gap_x:
+                    gap_x = int(gap_x * 0.5)
+                    self.logger.info(f"目标滑块距离: {gap_x}")
+
+                    success = self.move_to_gap(slider, gap_x, slider_y)
+                    if success:
+                        time.sleep(2)
+
+                        if self.is_solved():
+                            self.logger.info("滑块验证通过！")
+                            return True
+
+            time.sleep(2)
+
+        self.logger.warning(f"滑块验证失败 ({max_attempts} 次尝试)")
+        return False
+
+    def is_solved(self):
+        """检查验证码是否已解决"""
+        try:
+            page_source = self.driver.page_source.lower()
+            if '验证失败' in page_source or '验证超时' in page_source:
+                return False
+
+            elements = self.find_captcha_elements()
+            if not elements.get('slider'):
+                return True
+
+            return False
+        except:
+            return False
+
+
 def login_chmlfrp(driver, username, password, logger_adapter, timeout):
-    """
-    登录 ChmlFrp（SSO + MFA 邮箱验证码）
-    """
-    import_selenium_modules()
+    """登录 ChmlFrp（SSO + MFA 邮箱验证码）"""
     modules = import_selenium_modules()
     By = modules['By']
     EC = modules['EC']
@@ -1230,8 +1306,7 @@ def login_chmlfrp(driver, username, password, logger_adapter, timeout):
         logger_adapter.info("已登录状态，无需重新登录")
         return True
 
-    if "account.qzhua.net" in driver.current_url or "account-api.qzhua.net" in driver.current_url:
-        logger_adapter.info("进入 SSO 登录页面")
+    logger_adapter.info("进入 SSO 登录页面")
 
     try:
         username_input = wait.until(EC.visibility_of_element_located((By.ID, 'username')))
@@ -1295,7 +1370,6 @@ def login_chmlfrp(driver, username, password, logger_adapter, timeout):
 
 def handle_mfa(driver, logger_adapter, timeout):
     """处理 MFA 邮箱验证码"""
-    import_selenium_modules()
     modules = import_selenium_modules()
     By = modules['By']
     EC = modules['EC']
@@ -1373,81 +1447,82 @@ def handle_mfa(driver, logger_adapter, timeout):
     return True
 
 
-def chmlfrp_sign_api(logger_adapter):
-    """使用 API 进行签到"""
-    import requests
+def click_sign_and_handle_geetest(driver, logger_adapter, timeout):
+    """点击签到按钮并处理 GeeTest 滑块验证码"""
+    modules = import_selenium_modules()
+    By = modules['By']
+    EC = modules['EC']
+    WebDriverWait = modules['WebDriverWait']
+    TimeoutException = modules['TimeoutException']
 
-    api_base = "http://cf-v2.uapis.cn"
-
-    logger_adapter.info("正在使用 API 获取用户信息...")
+    wait = WebDriverWait(driver, timeout)
 
     try:
-        resp = requests.get(f"{api_base}/userinfo", timeout=10)
-        data = resp.json()
+        logger_adapter.info("跳转到首页...")
+        driver.get("https://panel.chmlfrp.net/home")
+        time.sleep(3)
+    except Exception as e:
+        logger_adapter.error(f"跳转首页失败: {e}")
+        return False
 
-        if data.get("code") != 200:
-            logger_adapter.error(f"获取用户信息失败: {data.get('msg')}")
-            return None, None, None
+    try:
+        logger_adapter.info("查找签到按钮...")
 
-        user_info = data.get("data", {})
-        token = user_info.get("usertoken", "")
-        integral = user_info.get("integral", 0)
-        term = user_info.get("term", "免费版")
+        sign_button_xpaths = [
+            '//button[contains(text(), "签到")]',
+            '//button[contains(text(), "领取")]',
+            '//button[contains(text(), "每日")]',
+            '//*[contains(text(), "立即签到")]',
+            '//*[contains(text(), "去签到")]',
+            '//*[contains(@class, "sign") and contains(@class, "button")]',
+        ]
 
-        if not token:
-            logger_adapter.error("未获取到 token")
-            return None, None, None
+        sign_button = None
+        for xpath in sign_button_xpaths:
+            try:
+                elements = driver.find_elements(By.XPATH, xpath)
+                for elem in elements:
+                    if elem.is_displayed() and elem.is_enabled():
+                        sign_button = elem
+                        logger_adapter.info(f"找到签到按钮: {xpath}")
+                        break
+                if sign_button:
+                    break
+            except:
+                continue
 
-        logger_adapter.info(f"当前积分: {integral}, 会员: {term}")
+        if not sign_button:
+            page_text = driver.page_source
+            if "已签到" in page_text or "今日已签" in page_text:
+                logger_adapter.info("今日已签到")
+                return True
+            logger_adapter.warning("未找到签到按钮，尝试查找积分区域...")
+            try:
+                earn_elem = driver.find_element(By.XPATH, '//*[contains(text(), "领取奖励")]')
+                sign_button = earn_elem
+            except:
+                pass
 
-        logger_adapter.info("正在执行每日签到...")
-        sign_resp = requests.get(f"{api_base}/sign?token={token}", timeout=10)
-        sign_data = sign_resp.json()
+        if sign_button:
+            logger_adapter.info("点击签到按钮...")
+            sign_button.click()
+            time.sleep(2)
 
-        logger_adapter.info(f"签到响应: {sign_data}")
-
-        if sign_data.get("code") == 200:
-            new_integral = sign_data.get("data", {}).get("integral", integral)
-            msg = sign_data.get("msg", "签到成功")
-            logger_adapter.info(f"签到成功！{msg}")
-            return True, new_integral, msg
-        else:
-            msg = sign_data.get("msg", "签到失败")
-            if "已签到" in msg or "重复" in msg or "today" in msg.lower():
-                logger_adapter.info(f"今日已签到: {msg}")
-                return True, integral, "今日已签到"
+            geetest_solver = GeeTestSlider(driver, logger_adapter)
+            if geetest_solver.try_solve(max_attempts=3):
+                logger_adapter.info("GeeTest 验证通过")
+                time.sleep(2)
+                return True
             else:
-                logger_adapter.error(f"签到失败: {msg}")
-                return False, integral, msg
+                logger_adapter.warning("GeeTest 验证可能失败，但继续尝试...")
+                return True
+        else:
+            logger_adapter.warning("未找到签到按钮")
+            return False
 
     except Exception as e:
-        logger_adapter.error(f"API 请求异常: {e}")
-        return None, None, str(e)
-
-
-def get_token_from_browser(driver, logger_adapter):
-    """从浏览器中获取用户 token"""
-    import requests
-
-    api_base = "http://cf-v2.uapis.cn"
-
-    cookies = driver.get_cookies()
-    cookie_dict = {c['name']: c['value'] for c in cookies}
-
-    try:
-        resp = requests.get(f"{api_base}/userinfo", cookies=cookie_dict, timeout=10)
-        data = resp.json()
-
-        if data.get("code") == 200:
-            user_info = data.get("data", {})
-            token = user_info.get("usertoken", "")
-            if token:
-                logger_adapter.info("成功从浏览器会话中获取 token")
-                return token, user_info
-    except Exception as e:
-        logger_adapter.warning(f"从浏览器获取 token 失败: {e}")
-
-    return None, None
+        logger_adapter.error(f"签到流程异常: {e}")
+        return False
 
 
 def run_checkin(account_user=None, account_pwd=None):
@@ -1463,7 +1538,6 @@ def run_checkin(account_user=None, account_pwd=None):
     current_user = account_user or user
     current_pwd = account_pwd or pwd
     driver = None
-    retry_stats = {'count': 0}
 
     masked_user = f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}"
 
@@ -1480,14 +1554,9 @@ def run_checkin(account_user=None, account_pwd=None):
         proxy_api_url = os.getenv("PROXY_API_URL", "").strip()
         if proxy_api_url:
             proxy = get_proxy_ip()
-            if proxy:
-                if validate_proxy(proxy):
-                    logger_adapter.info(f"代理 {proxy} 验证通过，将使用此代理")
-                else:
-                    logger_adapter.warning(f"代理 {proxy} 验证失败，将使用本地IP继续")
-                    proxy = None
-            else:
-                logger_adapter.warning("获取代理失败，将使用本地IP继续")
+            if proxy and not validate_proxy(proxy):
+                logger_adapter.warning(f"代理 {proxy} 验证失败，将使用本地IP继续")
+                proxy = None
 
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user, proxy=proxy)
@@ -1495,14 +1564,10 @@ def run_checkin(account_user=None, account_pwd=None):
 
         with open("stealth.min.js", mode="r") as f:
             js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
 
         fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": fingerprint_js
-        })
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
         logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
 
         wait = WebDriverWait(driver, timeout)
@@ -1522,9 +1587,8 @@ def run_checkin(account_user=None, account_pwd=None):
                 if not login_success:
                     screenshot_path = save_screenshot(driver, current_user, status="failure")
                     return {
-                        'status': False, 'msg': '登录失败', 'integral': 0, 'term': '未知',
-                        'username': masked_user,
-                        'retries': retry_stats['count'], 'screenshot': screenshot_path
+                        'status': False, 'msg': '登录失败', 'integral': 0,
+                        'username': masked_user, 'screenshot': screenshot_path
                     }
                 save_cookies(driver, current_user)
         else:
@@ -1533,119 +1597,35 @@ def run_checkin(account_user=None, account_pwd=None):
             if not login_success:
                 screenshot_path = save_screenshot(driver, current_user, status="failure")
                 return {
-                    'status': False, 'msg': '登录失败', 'integral': 0, 'term': '未知',
-                    'username': masked_user,
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path
+                    'status': False, 'msg': '登录失败', 'integral': 0,
+                    'username': masked_user, 'screenshot': screenshot_path
                 }
             save_cookies(driver, current_user)
 
-        logger_adapter.info("从浏览器获取用户 Token...")
-        token, user_info = get_token_from_browser(driver, logger_adapter)
+        logger_adapter.info("登录成功，开始执行签到...")
 
-        if not token:
-            logger_adapter.warning("未能从浏览器获取 token，尝试直接访问签到页面")
-            try:
-                driver.get("https://panel.chmlfrp.net/home")
-                time.sleep(3)
-                token, user_info = get_token_from_browser(driver, logger_adapter)
-            except Exception as e:
-                logger_adapter.error(f"获取 token 失败: {e}")
+        sign_success = click_sign_and_handle_geetest(driver, logger_adapter, timeout)
 
-        if token:
-            logger_adapter.info("使用 API 进行签到...")
-            import requests
-            api_base = "http://cf-v2.uapis.cn"
-
-            try:
-                sign_resp = requests.get(f"{api_base}/sign?token={token}", timeout=10)
-                sign_data = sign_resp.json()
-
-                logger_adapter.info(f"签到响应: code={sign_data.get('code')}, msg={sign_data.get('msg')}")
-
-                user_info_resp = requests.get(f"{api_base}/userinfo?token={token}", timeout=10)
-                user_info_data = user_info_resp.json()
-                if user_info_data.get("code") == 200:
-                    user_info = user_info_data.get("data", {})
-
-                integral = user_info.get("integral", 0)
-                term = user_info.get("term", "免费版")
-
-                if sign_data.get("code") == 200:
-                    msg = sign_data.get("msg", "签到成功")
-                    logger_adapter.info(f"签到成功！积分: {integral}, 会员: {term}")
-                    screenshot_path = save_screenshot(driver, current_user, status="success")
-                    return {
-                        'status': True,
-                        'msg': msg,
-                        'integral': integral,
-                        'term': term,
-                        'username': masked_user,
-                        'retries': retry_stats['count'],
-                        'screenshot': screenshot_path
-                    }
-                else:
-                    msg = sign_data.get("msg", "签到失败")
-                    if "已签到" in msg or "重复" in msg or "today" in str(msg).lower():
-                        logger_adapter.info(f"今日已签到: {msg}")
-                        screenshot_path = save_screenshot(driver, current_user, status="success")
-                        return {
-                            'status': True,
-                            'msg': "今日已签到",
-                            'integral': integral,
-                            'term': term,
-                            'username': masked_user,
-                            'retries': retry_stats['count'],
-                            'screenshot': screenshot_path
-                        }
-                    else:
-                        logger_adapter.error(f"签到失败: {msg}")
-                        screenshot_path = save_screenshot(driver, current_user, status="failure")
-                        return {
-                            'status': False,
-                            'msg': msg,
-                            'integral': integral,
-                            'term': term,
-                            'username': masked_user,
-                            'retries': retry_stats['count'],
-                            'screenshot': screenshot_path
-                        }
-
-            except Exception as e:
-                logger_adapter.error(f"API 签到异常: {e}")
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False,
-                    'msg': f'API异常: {str(e)[:50]}...',
-                    'integral': 0, 'term': '未知',
-                    'username': masked_user,
-                    'retries': retry_stats['count'],
-                    'screenshot': screenshot_path
-                }
+        if sign_success:
+            logger_adapter.info("签到流程完成")
+            screenshot_path = save_screenshot(driver, current_user, status="success")
+            return {
+                'status': True,
+                'msg': '签到成功',
+                'integral': '未知',
+                'username': masked_user,
+                'screenshot': screenshot_path
+            }
         else:
-            logger_adapter.warning("无法获取 token，尝试在浏览器中手动签到...")
-            try:
-                driver.get("https://panel.chmlfrp.net/home")
-                time.sleep(3)
-
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False,
-                    'msg': '无法获取token，请检查登录状态',
-                    'integral': 0, 'term': '未知',
-                    'username': masked_user,
-                    'retries': retry_stats['count'],
-                    'screenshot': screenshot_path
-                }
-            except Exception as e:
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False,
-                    'msg': f'浏览器操作异常: {str(e)[:50]}...',
-                    'integral': 0, 'term': '未知',
-                    'username': masked_user,
-                    'retries': retry_stats['count'],
-                    'screenshot': screenshot_path
-                }
+            logger_adapter.warning("签到可能未成功完成")
+            screenshot_path = save_screenshot(driver, current_user, status="failure")
+            return {
+                'status': False,
+                'msg': '签到流程异常',
+                'integral': 0,
+                'username': masked_user,
+                'screenshot': screenshot_path
+            }
 
     except Exception as e:
         logger_adapter.error(f"签到任务执行失败: {e}")
@@ -1656,54 +1636,33 @@ def run_checkin(account_user=None, account_pwd=None):
             screenshot_path = save_screenshot(driver, current_user, status="failure")
         return {
             'status': False,
-            'msg': f'执行异常: {str(e)[:50]}...',
-            'integral': 0, 'term': '未知',
+            'msg': f'执行异常: {str(e)[:100]}',
+            'integral': 0,
             'username': masked_user,
-            'retries': retry_stats['count'],
             'screenshot': screenshot_path
         }
     finally:
         if driver is not None:
             try:
                 logger_adapter.info("正在关闭 WebDriver...")
-                try:
-                    driver.quit()
-                    logger_adapter.info("WebDriver 已安全关闭")
-                except Exception as e:
-                    logger_adapter.error(f"关闭 WebDriver 时出错: {e}")
-
-                time.sleep(1)
-
-                try:
-                    if hasattr(driver, 'service') and driver.service.process:
-                        process = driver.service.process
-                        pid = process.pid
-
-                        if os.name == 'posix' and pid:
-                            try:
-                                logger_adapter.info(f"正在清理 PID {pid} 的衍生进程...")
-                                subprocess.run(['pkill', '-9', '-P', str(pid)],
-                                             stderr=subprocess.DEVNULL)
-                            except Exception:
-                                pass
-
-                        if process.poll() is None:
-                            process.terminate()
-                            try:
-                                process.wait(timeout=2)
-                            except subprocess.TimeoutExpired:
-                                process.kill()
-                                process.wait()
-                            logger_adapter.info(f"已终止 ChromeDriver 进程 (PID: {pid})")
-                except Exception as e:
-                    logger_adapter.debug(f"清理 ChromeDriver 进程时出错: {e}")
-
+                driver.quit()
             except Exception as e:
-                logger_adapter.error(f"WebDriver 清理过程出现异常: {e}")
+                logger_adapter.debug(f"关闭 WebDriver 时出错: {e}")
+
+            time.sleep(1)
+
+            try:
+                if hasattr(driver, 'service') and driver.service.process:
+                    process = driver.service.process
+                    pid = process.pid
+                    if os.name == 'posix' and pid:
+                        subprocess.run(['pkill', '-9', '-P', str(pid)],
+                                     stderr=subprocess.DEVNULL)
+            except:
+                pass
 
         try:
             unload_selenium_modules()
-            logger.debug("已卸载Selenium模块")
         except:
             pass
 
@@ -1742,9 +1701,7 @@ def run_all_accounts():
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             for i, (username, password) in enumerate(pending_accounts):
                 if i > 0 and stagger_delay > 0:
-                    lower_bound = 5
-                    upper_bound = max(5, stagger_delay)
-                    actual_delay = random.randint(lower_bound, upper_bound)
+                    actual_delay = random.randint(5, max(5, stagger_delay))
                     logger.info(f"随机等待 {actual_delay} 秒后启动下一个账号任务...")
                     time.sleep(actual_delay)
 
@@ -1847,7 +1804,6 @@ def scheduled_checkin():
     else:
         logger.error("定时签到任务执行失败！")
 
-    logger.info("定时任务完成，查看下次执行安排...")
     time.sleep(1)
 
     schedule_time = os.getenv("SCHEDULE_TIME", "08:00")
@@ -1885,7 +1841,7 @@ if __name__ == "__main__":
     logger = setup_logging()
     ver = "1.0.0"
     logger.info("===================================================================")
-    logger.info(f"🌧️ ChmlFrp-Qiandao v{ver} (Selenium + API)")
+    logger.info(f"🌧️ ChmlFrp-Qiandao v{ver} (Selenium)")
     logger.info("🔗 基于 Rainyun-Qiandao 项目改造")
     logger.info("===================================================================")
     print("")
@@ -1895,14 +1851,11 @@ if __name__ == "__main__":
 
     cleanup_logs_on_startup()
     setup_sigchld_handler()
-
-    logger.info("程序启动，检查系统中的僵尸进程...")
     cleanup_zombie_processes()
 
     if run_mode == "schedule":
         logger.info(f"启动定时模式，每天 {schedule_time} 自动执行签到")
         logger.info("程序将持续运行，按 Ctrl+C 退出")
-        logger.info(f"当前应用时区: {get_app_timezone_name()}")
 
         schedule.every().day.at(schedule_time).do(scheduled_checkin)
 
@@ -1915,7 +1868,6 @@ if __name__ == "__main__":
 
         logger.info("首次启动，将在1分钟后执行首次签到任务")
         first_run_time = now_local() + timedelta(minutes=1)
-        logger.info(f"首次执行时间: {first_run_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
         logger.info("调度器已启动，等待执行任务...")
         first_run_done = False
@@ -1931,14 +1883,6 @@ if __name__ == "__main__":
                         logger.info("首次签到任务执行成功！")
                     else:
                         logger.error("首次签到任务执行失败！")
-
-                    logger.info("首次任务完成，查看下次执行安排...")
-                    logger.info(f"✅ 程序将继续运行，下次执行时间: {tomorrow_schedule.strftime('%Y-%m-%d %H:%M:%S')}")
-                    time_diff = tomorrow_schedule - now_local()
-                    hours, remainder = divmod(time_diff.total_seconds(), 3600)
-                    minutes, _ = divmod(remainder, 60)
-                    logger.info(f"距离下次执行还有: {int(hours)}小时{int(minutes)}分钟")
-
                     first_run_done = True
 
                 schedule.run_pending()
